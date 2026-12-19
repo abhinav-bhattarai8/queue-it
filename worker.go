@@ -9,16 +9,18 @@ import (
 )
 
 type Worker struct {
-	store *Store
-	poll  time.Duration
+	store       *Store
+	emailSender EmailSender
+	poll        time.Duration
 }
 
-func NewWorker(store *Store, poll time.Duration) *Worker {
-	return &Worker{store: store, poll: poll}
+func NewWorker(store *Store, emailSender EmailSender, poll time.Duration) *Worker {
+	return &Worker{store: store, emailSender: emailSender, poll: poll}
 }
 
 // Set up a timer, every tick run a process
 func (w *Worker) Run(ctx context.Context) {
+	log.Printf("worker loop started (pool=%s)", w.poll)
 	ticker := time.NewTicker(w.poll)
 	defer ticker.Stop()
 
@@ -46,32 +48,51 @@ func (w *Worker) processOne(ctx context.Context) {
 
 	wf, steps, err := w.store.GetWorkflowWithSteps(ctx, run.WorkflowID)
 	if err != nil {
-		_ = w.store.FailRun(ctx, run.ID, err.Error())
+		w.failRun(ctx, run.ID, err.Error())
 		return
 	}
 
 	if !wf.IsActive {
-		_ = w.store.FailRun(ctx, run.ID, "Workflow is inactive")
+		w.failRun(ctx, run.ID, "Workflow is inactive")
 		return
 	}
 	payload := run.Payload
 
 	for _, step := range steps {
-		_ = w.store.SetRunStepPos(ctx, run.ID, step.Position)
-		payload, err = w.executeStep(step, payload)
+		if err := w.store.SetRunStepPos(ctx, run.ID, step.Position); err != nil {
+			log.Printf("[run id=%d] set step pos %d: %v", run.ID, step.Position, err)
+		}
+		stepCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		payload, err = w.executeStep(stepCtx, step, payload)
+		cancel()
 		if err != nil {
-			_ = w.store.FailRun(ctx, run.ID, fmt.Sprintf("step %d (%s): %v", step.Position, step.NodeType, err))
+			errMsg := fmt.Sprintf("step %d (%s): %v", step.Position, step.NodeType, err)
+			log.Printf("[run id=%d] %s", run.ID, errMsg)
+			w.failRun(ctx, run.ID, errMsg)
 			return
 		}
 	}
 
-	if err := w.store.CompleteRun(ctx, run.ID); err != nil {
+	completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	if err := w.store.CompleteRun(completeCtx, run.ID); err != nil {
 		log.Printf("complete run %d: %v", run.ID, err)
 	}
 }
 
+func (w *Worker) failRun(parentCtx context.Context, runID int64, errMsg string) {
+	failCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), 5*time.Second)
+	defer cancel()
+
+	if err := w.store.FailRun(failCtx, runID, errMsg); err != nil {
+		log.Printf("fail run %d: %v (original error: %s)", runID, err, errMsg)
+	}
+
+}
+
 // Execute one step in a workflow based on node type
-func (w *Worker) executeStep(step WorkflowStep, payload json.RawMessage) (json.RawMessage, error) {
+func (w *Worker) executeStep(ctx context.Context, step WorkflowStep, payload json.RawMessage) (json.RawMessage, error) {
 	if step.Kind == "trigger" {
 		return payload, nil
 	}
@@ -81,7 +102,18 @@ func (w *Worker) executeStep(step WorkflowStep, payload json.RawMessage) (json.R
 		log.Printf("[run step=%d] payload=%s", step.ID, string(payload))
 		return payload, nil
 	case "email":
-		log.Printf("[run step=%d] email stub config=%s payload=%s", step.ID, string(step.Config), string(payload))
+
+		if w.emailSender == nil {
+			return nil, fmt.Errorf("email sender is not configured")
+		}
+		msg, err := renderEmail(step.Config, payload)
+		if err != nil {
+			return nil, err
+		}
+		if err := w.emailSender.Send(ctx, msg); err != nil {
+			return nil, fmt.Errorf("send email: %w", err)
+		}
+		log.Printf("[run step=%d] email sent to=%s subject=%q", step.ID, msg.To, msg.Subject)
 		return payload, nil
 	default:
 		return nil, fmt.Errorf("unknown node_type %q", step.NodeType)
