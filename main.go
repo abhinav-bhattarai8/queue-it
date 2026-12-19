@@ -80,7 +80,27 @@ func main() {
 	store := NewStore(pool)
 	api := &API{store: store}
 
-	worker := NewWorker(store, 500*time.Millisecond)
+	smtpHost := os.Getenv("SMTP_HOST")
+	smtpPort := os.Getenv("SMTP_PORT")
+
+	if smtpPort == "" {
+		smtpPort = "1025"
+	}
+
+	var emailSender EmailSender
+	if smtpHost != "" {
+		emailSender = &SMTPSender{
+			Host:     smtpHost,
+			Port:     smtpPort,
+			Username: os.Getenv("SMTP_USER"),
+			Password: os.Getenv("SMTP_PASS"),
+		}
+	} else {
+		log.Printf("SMTP_HOST not set, using log only email sender")
+		emailSender = &LogEmailSender{}
+	}
+
+	worker := NewWorker(store, emailSender, 500*time.Millisecond)
 	workerDone := make(chan struct{})
 	go func() {
 		defer close(workerDone)
