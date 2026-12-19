@@ -1,0 +1,9 @@
+# Binaries / build output
+bin/
+queue-it
+*.exe
+*.test
+
+# Local config / secrets
+.env
+*.local
