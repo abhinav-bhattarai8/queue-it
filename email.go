@@ -84,7 +84,7 @@ func (s *SMTPSender) Send(ctx context.Context, msg EmailMessage) error {
 		return fmt.Errorf("smtp send canceled: %w", ctx.Err())
 	case err := <-sendErrCh:
 		if err != nil {
-			return fmt.Errorf("smtp sendmain: %w", err)
+			return fmt.Errorf("smtp sendmail: %w", err)
 		}
 		return nil
 	}

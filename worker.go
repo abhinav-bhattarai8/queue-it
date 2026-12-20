@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"time"
 )
 
@@ -12,13 +13,14 @@ type Worker struct {
 	store       *Store
 	emailSender EmailSender
 	poll        time.Duration
+	httpClient  *http.Client
 }
 
 func NewWorker(store *Store, emailSender EmailSender, poll time.Duration) *Worker {
-	return &Worker{store: store, emailSender: emailSender, poll: poll}
+	return &Worker{store: store, emailSender: emailSender, poll: poll, httpClient: &http.Client{Timeout: 10 * time.Second}}
 }
 
-// Set up a timer, every tick run a process
+// Set up a timer, every tick runs a process
 func (w *Worker) Run(ctx context.Context) {
 	log.Printf("worker loop started (pool=%s)", w.poll)
 	ticker := time.NewTicker(w.poll)
@@ -65,11 +67,16 @@ func (w *Worker) processOne(ctx context.Context) {
 		stepCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		payload, err = w.executeStep(stepCtx, step, payload)
 		cancel()
+
 		if err != nil {
 			errMsg := fmt.Sprintf("step %d (%s): %v", step.Position, step.NodeType, err)
 			log.Printf("[run id=%d] %s", run.ID, errMsg)
 			w.failRun(ctx, run.ID, errMsg)
 			return
+		}
+
+		if err := w.store.UpdateRunPayload(ctx, run.ID, payload); err != nil {
+			log.Printf("[run id=%d] update payload at step %d: %v", run.ID, step.Position, err)
 		}
 	}
 
@@ -78,7 +85,9 @@ func (w *Worker) processOne(ctx context.Context) {
 
 	if err := w.store.CompleteRun(completeCtx, run.ID); err != nil {
 		log.Printf("complete run %d: %v", run.ID, err)
+		return
 	}
+	log.Printf("[run id=%d workflow=%d] succeeded", run.ID, run.WorkflowID)
 }
 
 func (w *Worker) failRun(parentCtx context.Context, runID int64, errMsg string) {
@@ -98,9 +107,6 @@ func (w *Worker) executeStep(ctx context.Context, step WorkflowStep, payload jso
 	}
 
 	switch step.NodeType {
-	case "log":
-		log.Printf("[run step=%d] payload=%s", step.ID, string(payload))
-		return payload, nil
 	case "email":
 
 		if w.emailSender == nil {
@@ -115,6 +121,14 @@ func (w *Worker) executeStep(ctx context.Context, step WorkflowStep, payload jso
 		}
 		log.Printf("[run step=%d] email sent to=%s subject=%q", step.ID, msg.To, msg.Subject)
 		return payload, nil
+
+	case "http":
+		updated, err := executeHTTP(ctx, w.httpClient, step.Config, payload)
+		if err == nil {
+			log.Printf("[run step=%d] http completed", step.ID)
+		}
+		return updated, err
+
 	default:
 		return nil, fmt.Errorf("unknown node_type %q", step.NodeType)
 	}

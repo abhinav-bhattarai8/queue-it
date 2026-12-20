@@ -197,3 +197,9 @@ func (s *Store) FailRun(ctx context.Context, runID int64, errMsg string) error {
 	_, err := s.pool.Exec(ctx, query, runID, errMsg)
 	return err
 }
+
+func (s *Store) UpdateRunPayload(ctx context.Context, runID int64, payload json.RawMessage) error {
+	const query = `UPDATE workflow_runs SET payload = $2 WHERE id = $1;`
+	_, err := s.pool.Exec(ctx, query, runID, payload)
+	return err
+}
