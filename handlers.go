@@ -12,7 +12,8 @@ import (
 )
 
 type API struct {
-	store *Store
+	store  *Store
+	isProd bool
 }
 
 // Helper function to encode data and messages to an http response as json
@@ -41,11 +42,23 @@ func parseID(w http.ResponseWriter, r *http.Request, key string) (int64, bool) {
 // All API routes
 func (a *API) routes() *http.ServeMux {
 	mux := http.NewServeMux()
+
+	// health check and workflow trigger with webhook
 	mux.HandleFunc("GET /healthz", a.healthz)
-	mux.HandleFunc("POST /workflows", a.createWorkflow)
-	mux.HandleFunc("POST /workflows/{id}/steps", a.addStep)
-	mux.HandleFunc("GET /workflows/{id}", a.getWorkflowWithSteps)
 	mux.HandleFunc("POST /webhooks/{id}", a.triggerWebhook)
+
+	// all user authentication
+	mux.HandleFunc("POST /auth/register", a.register)
+	mux.HandleFunc("POST /auth/login", a.login)
+	mux.HandleFunc("POST /auth/logout", a.logout)
+	mux.HandleFunc("GET /auth/me", a.store.requireAuth(a.me))
+
+	// workflows and steps
+	mux.HandleFunc("POST /workflows", a.store.requireAuth(a.createWorkflow))
+	mux.HandleFunc("GET /workflows", a.store.requireAuth(a.listWorkflows))
+	mux.HandleFunc("POST /workflows/{id}/steps", a.store.requireAuth(a.addStep))
+	mux.HandleFunc("GET /workflows/{id}", a.store.requireAuth(a.getWorkflowWithSteps))
+
 	return mux
 }
 
@@ -61,6 +74,7 @@ func (a *API) healthz(w http.ResponseWriter, r *http.Request) {
 
 // Create a workflow based on name sent through request
 func (a *API) createWorkflow(w http.ResponseWriter, r *http.Request) {
+	user, _ := userFromContext(r.Context())
 	var req struct {
 		Name string `json:"name"`
 	}
@@ -70,7 +84,7 @@ func (a *API) createWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "name is required")
 	}
 
-	wf, err := a.store.CreateWorkflow(r.Context(), req.Name)
+	wf, err := a.store.CreateWorkflow(r.Context(), user.ID, req.Name)
 	if err != nil {
 		log.Println(err)
 		writeError(w, http.StatusInternalServerError, "could not create workflow")
@@ -82,9 +96,23 @@ func (a *API) createWorkflow(w http.ResponseWriter, r *http.Request) {
 
 // Add a step to a workflow based on struct send through request
 func (a *API) addStep(w http.ResponseWriter, r *http.Request) {
+	user, _ := userFromContext(r.Context())
 	wfID, ok := parseID(w, r, "id")
 
 	if !ok {
+		return
+	}
+
+	wf, _, err := a.store.GetWorkflowStepsByUser(r.Context(), wfID, user.ID)
+
+	if err != nil {
+		log.Println(err)
+		writeError(w, http.StatusInternalServerError, "could not verify workflow")
+		return
+	}
+
+	if wf.ID == 0 {
+		writeError(w, http.StatusNotFound, "workflow not found")
 		return
 	}
 
@@ -114,6 +142,7 @@ func (a *API) addStep(w http.ResponseWriter, r *http.Request) {
 
 // Fetch workflow and its steps based on Workflow ID in path value in request
 func (a *API) getWorkflowWithSteps(w http.ResponseWriter, r *http.Request) {
+	user, _ := userFromContext(r.Context())
 	wfID, ok := parseID(w, r, "id")
 
 	if !ok {
@@ -125,12 +154,16 @@ func (a *API) getWorkflowWithSteps(w http.ResponseWriter, r *http.Request) {
 		Steps    []WorkflowStep `json:"steps"`
 	}
 
-	wf, wfs, err := a.store.GetWorkflowWithSteps(r.Context(), wfID)
+	wf, wfs, err := a.store.GetWorkflowStepsByUser(r.Context(), wfID, user.ID)
 
 	if err != nil {
 		log.Println(err)
 		writeError(w, http.StatusInternalServerError, "could not fetch workflow")
 		return
+	}
+
+	if wf.ID == 0 {
+		writeError(w, http.StatusNotFound, "workflow not found")
 	}
 
 	writeJSON(w, http.StatusOK, res{Workflow: wf, Steps: wfs})
@@ -188,4 +221,16 @@ func (a *API) triggerWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusAccepted, run)
 
+}
+
+// Return all workflows for a user
+func (a *API) listWorkflows(w http.ResponseWriter, r *http.Request) {
+	user, _ := userFromContext(r.Context())
+	workflows, err := a.store.GetWorkflowsByUser(r.Context(), user.ID)
+	if err != nil {
+		log.Println(err)
+		writeError(w, http.StatusInternalServerError, "could not list workflows for user")
+		return
+	}
+	writeJSON(w, http.StatusOK, workflows)
 }

@@ -78,7 +78,8 @@ func main() {
 	}
 
 	store := NewStore(pool)
-	api := &API{store: store}
+	isProd := os.Getenv("ENV") == "production"
+	api := &API{store: store, isProd: isProd}
 
 	smtpHost := os.Getenv("SMTP_HOST")
 	smtpPort := os.Getenv("SMTP_PORT")

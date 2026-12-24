@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -19,12 +20,13 @@ func NewStore(pool *pgxpool.Pool) *Store {
 }
 
 // Insert a new workflow into the database and return Workflow struct if successful
-func (s *Store) CreateWorkflow(ctx context.Context, name string) (Workflow, error) {
+func (s *Store) CreateWorkflow(ctx context.Context, userID int64, name string) (Workflow, error) {
 
-	const query = `INSERT INTO workflows (name) VALUES ($1) RETURNING id, name, is_active, created_at, updated_at;`
+	const query = `INSERT INTO workflows (user_id, name) VALUES ($1, $2) RETURNING id, 
+	 user_id, name, is_active, created_at, updated_at;`
 
 	var wf Workflow
-	err := s.pool.QueryRow(ctx, query, name).Scan(&wf.ID, &wf.Name, &wf.IsActive, &wf.CreatedAt, &wf.UpdatedAt)
+	err := s.pool.QueryRow(ctx, query, userID, name).Scan(&wf.ID, &wf.UserId, &wf.Name, &wf.IsActive, &wf.CreatedAt, &wf.UpdatedAt)
 
 	if err != nil {
 		return Workflow{}, fmt.Errorf("create workflow: %w", err)
@@ -100,6 +102,79 @@ func (s *Store) GetWorkflowWithSteps(ctx context.Context, workflowID int64) (Wor
 
 	if err != nil {
 		return Workflow{}, nil, fmt.Errorf("get workflow with steps, scan step: %w", err)
+	}
+
+	return wf, steps, nil
+}
+
+// Get workflow based on given user id
+func (s *Store) GetWorkflowsByUser(ctx context.Context, userID int64) ([]Workflow, error) {
+	const query = `
+	 SELECT id, user_id, name, is_active, created_at, updated_at
+	 FROM workflows
+	 WHERE user_id = $1
+	 ORDER BY created_at DESC;
+	`
+
+	rows, err := s.pool.Query(ctx, query, userID)
+	if err != nil {
+		return nil, fmt.Errorf("get workflows by user: %w", err)
+	}
+
+	defer rows.Close()
+	workflows, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Workflow, error) {
+		var wf Workflow
+		err := row.Scan(&wf.ID, &wf.UserId, &wf.Name, &wf.IsActive, &wf.CreatedAt, &wf.UpdatedAt)
+		return wf, err
+	})
+
+	if err != nil {
+		return nil, fmt.Errorf("get workflows by user: %w", err)
+	}
+	if workflows == nil {
+		workflows = make([]Workflow, 0)
+	}
+	return workflows, nil
+}
+
+// Get workflow with its associated steps based on user and workflow id
+func (s *Store) GetWorkflowStepsByUser(ctx context.Context, workflowID, userID int64) (Workflow, []WorkflowStep, error) {
+	const fetchWorkflow = `SELECT id, user_id, name, is_active, created_at, updated_at
+	FROM workflows WHERE id = $1 AND user_id = $2;`
+
+	const fetchSteps = `
+	   SELECT id, workflow_id, position, kind, node_type, config, created_at, updated_at
+	   FROM workflow_steps
+	   WHERE workflow_id = $1
+	   ORDER BY position ASC;
+	`
+	var wf Workflow
+	err := s.pool.QueryRow(ctx, fetchWorkflow, workflowID, userID).Scan(&wf.ID, &wf.UserId,
+		&wf.Name, &wf.IsActive, &wf.CreatedAt, &wf.UpdatedAt)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Workflow{}, nil, nil
+	}
+
+	if err != nil {
+		return Workflow{}, nil, fmt.Errorf("get workflow steps by user: %w", err)
+	}
+	rows, err := s.pool.Query(ctx, fetchSteps, workflowID)
+
+	if err != nil {
+		return Workflow{}, nil, fmt.Errorf("get workflow steps by user: %w", err)
+	}
+	defer rows.Close()
+	steps, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (WorkflowStep, error) {
+		var step WorkflowStep
+		err := row.Scan(
+			&step.ID, &step.WorkflowID, &step.Position, &step.Kind,
+			&step.NodeType, &step.Config, &step.CreatedAt, &step.UpdatedAt,
+		)
+		return step, err
+	})
+	if err != nil {
+		return Workflow{}, nil, fmt.Errorf("get workflow with steps for user, scan step: %w", err)
 	}
 
 	return wf, steps, nil
@@ -198,8 +273,71 @@ func (s *Store) FailRun(ctx context.Context, runID int64, errMsg string) error {
 	return err
 }
 
+// Update the payload of a workflow run
 func (s *Store) UpdateRunPayload(ctx context.Context, runID int64, payload json.RawMessage) error {
 	const query = `UPDATE workflow_runs SET payload = $2 WHERE id = $1;`
 	_, err := s.pool.Exec(ctx, query, runID, payload)
+	return err
+}
+
+// Create a user on the DB
+func (s *Store) CreateUser(ctx context.Context, email, passwordHash string) (*User, error) {
+	const query = `
+	INSERT INTO users (email, password_hash)
+	VALUES ($1, $2)
+	RETURNING id, email, password_hash, created_at
+	;`
+
+	var u User
+	err := s.pool.QueryRow(ctx, query, email, passwordHash).Scan(&u.ID, &u.Email, &u.PasswordHash,
+		&u.CreatedAt)
+
+	if err != nil {
+		return nil, err
+	}
+
+	return &u, nil
+}
+
+// Fetch a user based on email
+func (s *Store) GetUserByEmail(ctx context.Context, email string) (*User, error) {
+	const query = `SELECT id, email, password_hash, created_at FROM users WHERE email = $1`
+
+	var u User
+	err := s.pool.QueryRow(ctx, query, email).Scan(&u.ID, &u.Email, &u.PasswordHash, &u.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+// Insert session in the DB
+func (s *Store) CreateSession(ctx context.Context, userID int64, tokenHash string, expiresAt time.Time) error {
+	const query = `INSERT INTO sessions (user_id, token_hash, expires_at)
+		VALUES ($1, $2, $3);`
+
+	_, err := s.pool.Exec(ctx, query, userID, tokenHash, expiresAt)
+	return err
+}
+
+// Fetch a user based on token's hash
+func (s *Store) GetUserBySessionTokenHash(ctx context.Context, tokenHash string) (*User, error) {
+	const query = `SELECT u.id, u.email, u.password_hash, u.created_at
+		FROM sessions s
+		JOIN users u ON u.id = s.user_id
+		WHERE s.token_hash = $1 AND s.expires_at > NOW();`
+
+	var u User
+	err := s.pool.QueryRow(ctx, query, tokenHash).Scan(&u.ID, &u.Email, &u.PasswordHash, &u.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+// Remove a session from the DB
+func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
+	const query = `DELETE FROM sessions WHERE token_hash = $1;`
+	_, err := s.pool.Exec(ctx, query, tokenHash)
 	return err
 }
