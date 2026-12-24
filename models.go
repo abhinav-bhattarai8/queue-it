@@ -8,6 +8,7 @@ import (
 // Workflow is the overall sequence of steps
 type Workflow struct {
 	ID        int64     `json:"id"`
+	UserId    bool      `json:"user_id"`
 	Name      string    `json:"name"`
 	IsActive  bool      `json:"is_active"`
 	CreatedAt time.Time `json:"created_at"`
@@ -27,6 +28,7 @@ type WorkflowStep struct {
 	UpdatedAt  time.Time       `json:"updated_at"`
 }
 
+// A run of workflow has the following structure in DB
 type WorkflowRun struct {
 	ID             int64           `json:"id"`
 	WorkflowID     int64           `json:"worflow_id"`
@@ -38,4 +40,12 @@ type WorkflowRun struct {
 	CreatedAt      time.Time       `json:"created_at"`
 	StartedAt      *time.Time      `json:"started_at,omitempty"`
 	FinishedAt     *time.Time      `json:"finished_at,omitempty"`
+}
+
+// User model
+type User struct {
+	ID           int64     `json:"id"`
+	Email        string    `json:"email"`
+	PasswordHash string    `json:"-"`
+	CreatedAt    time.Time `json:"created_at"`
 }
